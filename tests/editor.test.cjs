@@ -112,6 +112,21 @@ function flippedRotatedFrame({ width, height, pixels }) {
   return { width: height * 3, height: width * 3, pixels: expected };
 }
 
+function cropFrame(frame, left, top, width, height) {
+  const pixels = [];
+  for (let y = top; y < top + height; y++) {
+    for (let x = left; x < left + width; x++) {
+      if (x < 0 || y < 0 || x >= frame.width || y >= frame.height) {
+        pixels.push(0, 0, 0, 0);
+      } else {
+        const index = (y * frame.width + x) * 4;
+        pixels.push(...frame.pixels.slice(index, index + 4));
+      }
+    }
+  }
+  return { width, height, pixels };
+}
+
 async function batchEdit(page) {
   await page.locator("#scale").selectOption("3");
   await page.locator("#flip-x").check();
@@ -251,6 +266,54 @@ test("scale choices and quarter turns keep exact pixel blocks with vertical flip
   }
 });
 
+test("comparison zoom steps both views and the split grid without changing downloads", async (t) => {
+  const page = await openEditor(t, "en-US");
+  const buffer = await makePng(page);
+  await page.locator("#file-input").setInputFiles({ name: "sprite.png", mimeType: "image/png", buffer });
+  await page.getByRole("button", { name: "sprite.png", exact: true }).waitFor();
+  await batchEdit(page);
+
+  const zoomIn = page.getByRole("button", { name: "Zoom in" });
+  const zoomOut = page.getByRole("button", { name: "Zoom out" });
+  const level = page.locator("#zoom-level");
+  assert.equal(await level.textContent(), "100%");
+  assert.equal(await zoomOut.isDisabled(), true);
+  for (const factor of [2, 4, 6, 8, 12, 16]) {
+    await zoomIn.click();
+    assert.equal(await level.textContent(), `${factor * 100}%`);
+    const sizes = await page.locator(".image-frame img").evaluateAll((images) =>
+      images.map((image) => {
+        const { width, height } = image.getBoundingClientRect();
+        return [width, height];
+      }));
+    assert.deepEqual(sizes, [[3 * factor, 2 * factor], [6 * factor, 9 * factor]]);
+  }
+  assert.equal(await zoomIn.isDisabled(), true);
+  assert.equal(await page.locator("#original-size").textContent(), "3 \u00d7 2");
+  assert.equal(await page.locator("#preview-size").textContent(), "6 \u00d7 9");
+
+  await page.locator("#split-enabled").check();
+  await page.locator("#tile-width").fill("4");
+  await page.locator("#tile-height").fill("4");
+  await page.locator("#offset-x").fill("1");
+  const frame = await page.locator("#preview-frame").boundingBox();
+  const grid = await page.locator("#split-grid").boundingBox();
+  assert.deepEqual([frame.width, frame.height], [96, 144]);
+  assert.deepEqual([grid.x - frame.x, grid.y - frame.y, grid.width, grid.height], [16, 0, 80, 144]);
+  const files = unzipSync((await download(page, "#save")).bytes);
+  const edited = flippedRotatedFrame({ width: 3, height: 2, pixels: colors.flat() });
+  assert.deepEqual(await decode(page, files["sprite_1_2.png"], "image/png"), [cropFrame(edited, 5, 0, 1, 4)]);
+
+  await zoomOut.click();
+  assert.equal(await level.textContent(), "1200%");
+  assert.equal(await zoomIn.isEnabled(), true);
+  await page.locator("#language").selectOption("zh-Hant");
+  await page.getByRole("button", { name: "縮小" }).waitFor();
+  await page.locator("#clear").click();
+  assert.equal(await level.textContent(), "100%");
+  assert.equal(await page.getByRole("button", { name: "縮小" }).isDisabled(), true);
+});
+
 test("a truncated GIF is not exported as a partial animation", async (t) => {
   const page = await openEditor(t, "en-US");
   const buffer = makeGif(true).subarray(0, -1);
@@ -270,4 +333,157 @@ test("oversized edits report which file cannot be saved", async (t) => {
   await page.locator("#save").click();
   await page.getByText("wide.png: The edited image exceeds", { exact: false }).waitFor();
   assert.equal(await page.locator("#save").isEnabled(), true);
+});
+
+test("split ZIPs keep partial PNG edges and Fixed Size pads them", async (t) => {
+  const page = await openEditor(t, "en-US");
+  await page.locator("#file-input").setInputFiles([
+    { name: "square.png", mimeType: "image/png", buffer: await makePng(page, 196, 196, null) },
+    { name: "wide.PNG", mimeType: "image/png", buffer: await makePng(page, 200, 196, null) },
+  ]);
+  const wide = page.getByRole("button", { name: "wide.PNG", exact: true });
+  await wide.waitFor();
+  assert.equal(await page.locator("#split-controls").isVisible(), false);
+  assert.equal(await page.locator("#split-grid").isVisible(), false);
+  await page.getByRole("checkbox", { name: "Split image" }).check();
+  assert.equal(await page.locator("#fixed-size").isChecked(), false);
+  let saved = await download(page, "#save");
+  assert.equal(saved.name, "square-tiles.zip");
+  let files = unzipSync(saved.bytes);
+  assert.equal(Object.keys(files).length, 25);
+  let [corner] = await decode(page, files["square_5_5.png"], "image/png");
+  assert.deepEqual([corner.width, corner.height], [4, 4]);
+
+  await page.locator("#offset-x").fill("4");
+  await page.locator("#offset-y").fill("4");
+  const grid = await page.locator("#split-grid").boundingBox();
+  const frame = await page.locator("#preview-frame").boundingBox();
+  assert.deepEqual([grid.x - frame.x, grid.y - frame.y, grid.width, grid.height], [4, 4, 192, 192]);
+  const line = await page.screenshot({
+    clip: { x: Math.floor(grid.x + 47), y: Math.round(grid.y + 10), width: 4, height: 1 },
+  });
+  const [cut] = await decode(page, line, "image/png");
+  assert.ok(cut.pixels.some((blue, i) => i % 4 === 2 && blue > cut.pixels[i - 2] + 70),
+    "the first interior cut is visibly blue");
+
+  assert.equal(Object.keys(unzipSync((await download(page, "#save")).bytes)).length, 16);
+  saved = await download(page, "#save-all");
+  assert.equal(saved.name, "pixel-images.zip");
+  files = unzipSync(saved.bytes);
+  assert.equal(Object.keys(files).length, 36);
+  assert.deepEqual(Object.keys(files).slice(16, 21),
+    ["wide_1_1.PNG", "wide_1_2.PNG", "wide_1_3.PNG", "wide_1_4.PNG", "wide_1_5.PNG"]);
+  [corner] = await decode(page, files["wide_4_5.PNG"], "image/png");
+  assert.deepEqual([corner.width, corner.height], [4, 48]);
+
+  await wide.click();
+  await page.locator("#fixed-size").check();
+  files = unzipSync((await download(page, "#save")).bytes);
+  [corner] = await decode(page, files["wide_4_5.PNG"], "image/png");
+  assert.deepEqual([corner.width, corner.height], [48, 48]);
+
+  await page.locator("#language").selectOption("zh-Hant");
+  await page.getByRole("checkbox", { name: "固定大小" }).waitFor();
+  await page.locator("#clear").click();
+  assert.equal(await page.locator("#split-controls").isVisible(), false);
+  await page.getByRole("checkbox", { name: "分割圖片" }).check();
+  assert.equal(await page.locator("#fixed-size").isChecked(), false);
+  for (const id of ["offset-x", "offset-y"]) assert.equal(await page.locator(`#${id}`).inputValue(), "0");
+  for (const id of ["tile-width", "tile-height"]) assert.equal(await page.locator(`#${id}`).inputValue(), "48");
+});
+
+test("negative offsets place a 24 px PNG inside its 48 px transparent tile", async (t) => {
+  const page = await openEditor(t, "en-US");
+  const pixels = Array(24 * 24).fill(colors[0]).flat();
+  const buffer = await makePng(page, 24, 24, pixels);
+  await page.locator("#file-input").setInputFiles({ name: "dot.png", mimeType: "image/png", buffer });
+  await page.getByRole("button", { name: "dot.png", exact: true }).waitFor();
+  await page.locator("#split-enabled").check();
+  await page.locator("#fixed-size").check();
+  let files = unzipSync((await download(page, "#save")).bytes);
+  const source = { width: 24, height: 24, pixels };
+  assert.deepEqual(await decode(page, files["dot_1_1.png"], "image/png"), [cropFrame(source, 0, 0, 48, 48)]);
+
+  await page.locator("#offset-x").fill("-12");
+  await page.locator("#offset-y").fill("-12");
+  assert.equal(await page.locator("#preview-size").textContent(), "48 \u00d7 48");
+  files = unzipSync((await download(page, "#save")).bytes);
+  assert.deepEqual(Object.keys(files), ["dot_1_1.png"]);
+  assert.deepEqual(await decode(page, files["dot_1_1.png"], "image/png"), [cropFrame(source, -12, -12, 48, 48)]);
+
+  await page.locator("#fixed-size").uncheck();
+  await page.locator("#tile-width").fill("20");
+  await page.locator("#offset-x").fill("-5");
+  await page.locator("#offset-y").fill("0");
+  files = unzipSync((await download(page, "#save")).bytes);
+  assert.deepEqual(Object.keys(files), ["dot_1_1.png", "dot_1_2.png"]);
+  assert.deepEqual(await decode(page, files["dot_1_1.png"], "image/png"), [cropFrame(source, 0, 0, 15, 24)]);
+  assert.deepEqual(await decode(page, files["dot_1_2.png"], "image/png"), [cropFrame(source, 15, 0, 9, 24)]);
+});
+
+test("split GIF tiles preserve transformed pixels, transparent padding, delays and loops", async (t) => {
+  const page = await openEditor(t, "en-US");
+  const buffer = makeGif(true);
+  await page.locator("#file-input").setInputFiles({ name: "walk.gif", mimeType: "image/gif", buffer });
+  await page.getByRole("button", { name: "walk.gif", exact: true }).waitFor();
+  await batchEdit(page);
+  await page.locator("#split-enabled").check();
+  await page.locator("#tile-width").fill("5");
+  await page.locator("#tile-height").fill("6");
+  await page.locator("#offset-x").fill("-7");
+  await page.locator("#offset-y").fill("-2");
+  await page.locator("#fixed-size").check();
+  const files = unzipSync((await download(page, "#save")).bytes);
+  assert.equal(Object.keys(files).length, 9);
+  const transformed = (await decode(page, buffer, "image/gif")).map(flippedRotatedFrame);
+  const source = new GifReader(buffer);
+  for (const [row, y] of [-2, 4, 10].entries()) {
+    for (const [column, x] of [-2, 3, 8].entries()) {
+      const name = `walk_${row + 1}_${column + 1}.gif`;
+      const reader = new GifReader(files[name]);
+      assert.equal(reader.numFrames(), 4, name);
+      assert.equal(reader.loopCount(), 3, name);
+      for (let i = 0; i < reader.numFrames(); i++) {
+        assert.equal(reader.frameInfo(i).delay, source.frameInfo(i).delay, `${name}, frame ${i}`);
+      }
+      assert.deepEqual(await decode(page, files[name], "image/gif"),
+        transformed.map((frame) => cropFrame(frame, x, y, 5, 6)), name);
+    }
+  }
+
+  const bytes = [];
+  const writer = new GifWriter(bytes, 2, 2, { palette: [0xff0000, 0x0000ff], background: 1 });
+  writer.addFrame(0, 0, 2, 2, [0, 0, 0, 0]);
+  writer.end();
+  await page.locator("#file-input").setInputFiles({
+    name: "opaque.gif", mimeType: "image/gif", buffer: Buffer.from(bytes),
+  });
+  await page.getByRole("button", { name: "opaque.gif", exact: true }).click();
+  await page.locator("#scale").selectOption("1");
+  await page.locator("#offset-x").fill("-1");
+  await page.locator("#offset-y").fill("-1");
+  const opaqueTiles = unzipSync((await download(page, "#save")).bytes);
+  const opaque = { width: 2, height: 2, pixels: Array(4).fill(colors[0]).flat() };
+  assert.deepEqual(await decode(page, opaqueTiles["opaque_1_1.gif"], "image/gif"),
+    [cropFrame(opaque, -1, -1, 5, 6)]);
+});
+
+test("invalid or unexportable split grids report why no ZIP was saved", async (t) => {
+  const page = await openEditor(t, "en-US");
+  const buffer = await makePng(page, 257, 256, null);
+  await page.locator("#file-input").setInputFiles({ name: "wide.png", mimeType: "image/png", buffer });
+  await page.getByRole("button", { name: "wide.png", exact: true }).waitFor();
+  await page.locator("#split-enabled").check();
+  await page.locator("#tile-width").fill("0");
+  assert.match(await page.locator("#split-error").textContent(), /whole-pixel sizes/);
+  assert.equal(await page.locator("#split-grid").isVisible(), false);
+  await page.locator("#tile-width").fill("1");
+  await page.locator("#tile-height").fill("1");
+  await page.locator("#offset-x").fill("257");
+  assert.match(await page.locator("#split-error").textContent(), /outside the edited image/);
+  await page.locator("#save").click();
+  await page.getByText("wide.png: The split grid starts outside the edited image.").waitFor();
+  await page.locator("#offset-x").fill("0");
+  await page.locator("#save").click();
+  await page.getByText("wide.png: Too many files for one ZIP.", { exact: false }).waitFor();
 });
