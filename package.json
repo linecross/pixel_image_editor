@@ -1,0 +1,16 @@
+{
+  "name": "pixel-image-editor",
+  "private": true,
+  "scripts": {
+    "build": "node build-vendor.cjs",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "fflate": "0.8.4",
+    "gifuct-js": "2.1.2",
+    "js-binary-schema-parser": "2.0.3",
+    "omggif": "1.0.10",
+    "playwright": "1.66.0"
+  }
+}
