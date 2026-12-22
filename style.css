@@ -52,7 +52,7 @@ main {
 
 .files, .editor, .controls { display: flex; flex-direction: column; gap: .8rem; }
 
-button, select {
+button, select, input[type="number"] {
   min-height: 2.4rem;
   border: 1px solid var(--line);
   border-radius: .35rem;
@@ -118,6 +118,10 @@ button:disabled, select:disabled { opacity: .58; cursor: default; }
 .empty span { color: var(--muted); }
 .dragging .editor { outline: 3px dashed var(--accent); outline-offset: -4px; background: var(--tint); }
 
+.zoom-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.zoom-controls button { min-width: 2.4rem; }
+#zoom-level { min-width: 4.5em; text-align: center; font-variant-numeric: tabular-nums; }
+
 .comparison {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -160,6 +164,17 @@ figcaption small { color: var(--muted); font-variant-numeric: tabular-nums; }
   transform-origin: 0 0;
 }
 
+#split-grid {
+  position: absolute;
+  pointer-events: none;
+  --grid-color: #006dffb3;
+  box-shadow: inset 0 0 0 1px var(--grid-color);
+  background-image: linear-gradient(to right, var(--grid-color) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-color) 1px, transparent 1px);
+  background-size: var(--tile-width) 100%, 100% var(--tile-height);
+  background-position: var(--grid-x) 0, 0 var(--grid-y);
+}
+
 .save-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
 .save-buttons button { padding-inline: .3rem; }
 
@@ -176,6 +191,11 @@ legend { padding-inline: .35rem; font-weight: 650; }
 .option > span { font-weight: 600; }
 .check { display: flex; align-items: center; gap: .4rem; }
 .check input { accent-color: var(--accent); }
+.split-toggle { margin-top: .8rem; }
+.split-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
+.split-fields input { min-width: 0; padding-inline: .35rem; }
+.split-help, #split-error:not(:empty) { margin-top: .4rem; }
+#split-error { color: #77262b; }
 
 #status:not(:empty), #errors:not(:empty) {
   margin-bottom: .75rem;

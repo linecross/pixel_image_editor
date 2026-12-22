@@ -9,6 +9,9 @@ const text = {
     noFiles: "No images added.",
     clear: "Clear All",
     comparison: "Comparison",
+    zoom: "Zoom",
+    zoomIn: "Zoom in",
+    zoomOut: "Zoom out",
     drop: "Drag PNG or GIF images here",
     dropHelp: "or select files. You can add multiple images, including animated GIFs.",
     original: "Original",
@@ -24,6 +27,16 @@ const text = {
     horizontal: "Horizontal",
     vertical: "Vertical",
     rotate: "Rotate",
+    split: "Split image",
+    tileWidth: "Width",
+    tileHeight: "Height",
+    offsetX: "X-offset",
+    offsetY: "Y-offset",
+    fixedSize: "Fixed Size",
+    splitHelp: "Tiles are saved in a ZIP. Fixed Size pads edges with transparency.",
+    invalidSplit: "Enter whole-pixel sizes from 1 to 8192 and whole-pixel offsets.",
+    splitOutside: "The split grid starts outside the edited image.",
+    tooManyTiles: "Too many files for one ZIP. Use larger tiles or save fewer images at once.",
     remove: (name) => `Remove ${name}`,
     loading: "Opening images\u2026",
     saving: "Preparing download\u2026",
@@ -41,6 +54,9 @@ const text = {
     noFiles: "尚未加入圖片。",
     clear: "全部清除",
     comparison: "比較",
+    zoom: "檢視縮放",
+    zoomIn: "放大",
+    zoomOut: "縮小",
     drop: "將 PNG 或 GIF 圖片拖曳到這裡",
     dropHelp: "或選擇檔案。可一次加入多張圖片，包括 GIF 動畫。",
     original: "原始圖片",
@@ -56,6 +72,16 @@ const text = {
     horizontal: "水平",
     vertical: "垂直",
     rotate: "旋轉",
+    split: "分割圖片",
+    tileWidth: "寬度",
+    tileHeight: "高度",
+    offsetX: "X 偏移",
+    offsetY: "Y 偏移",
+    fixedSize: "固定大小",
+    splitHelp: "分割後的圖片會儲存為 ZIP。固定大小會以透明像素填補邊緣。",
+    invalidSplit: "寬度和高度請輸入 1 至 8192 的整數像素，偏移也須為整數像素。",
+    splitOutside: "分割格線的起點超出編輯後的圖片範圍。",
+    tooManyTiles: "ZIP 的檔案數量超出上限。請加大分割尺寸或減少一次儲存的圖片。",
     remove: (name) => `移除 ${name}`,
     loading: "正在開啟圖片…",
     saving: "正在準備下載…",
@@ -75,16 +101,30 @@ const pickButton = get("pick");
 const clearButton = get("clear");
 const saveButton = get("save");
 const saveAllButton = get("save-all");
+const zoomIn = get("zoom-in");
+const zoomOut = get("zoom-out");
+const zoomLevel = get("zoom-level");
+const zoomLevels = [1, 2, 4, 6, 8, 12, 16];
 const batch = get("batch");
 const scale = get("scale");
 const flipX = get("flip-x");
 const flipY = get("flip-y");
 const rotation = get("rotation");
+const splitEnabled = get("split-enabled");
+const splitControls = get("split-controls");
+const tileWidth = get("tile-width");
+const tileHeight = get("tile-height");
+const offsetX = get("offset-x");
+const offsetY = get("offset-y");
+const fixedSize = get("fixed-size");
+const splitOverlay = get("split-grid");
+const splitError = get("split-error");
 const original = { image: get("original-image"), frame: get("original-frame"), size: get("original-size") };
 const edited = { image: get("preview-image"), frame: get("preview-frame"), size: get("preview-size") };
 const entries = [];
 let selected = null;
 let displayed = null;
+let zoomIndex = 0;
 let busy = "";
 let errors = [];
 let language = /^zh-(?:hant|tw|hk|mo)(?:-|$)/i.test(navigator.language) ? "zh-Hant" : "en";
@@ -95,6 +135,13 @@ function options() {
     flipX: flipX.checked,
     flipY: flipY.checked,
     rotation: Number(rotation.value),
+    split: splitEnabled.checked ? {
+      width: tileWidth.valueAsNumber,
+      height: tileHeight.valueAsNumber,
+      x: offsetX.valueAsNumber,
+      y: offsetY.valueAsNumber,
+      fixed: fixedSize.checked,
+    } : null,
   };
 }
 
@@ -141,13 +188,29 @@ function renderList() {
   get("empty-files").hidden = entries.length !== 0;
 }
 
+function zoomedPx(pixels) {
+  return `${pixels * zoomLevels[zoomIndex]}px`;
+}
+
+function setZoom(index) {
+  zoomIndex = Math.max(0, Math.min(zoomLevels.length - 1, index));
+  zoomLevel.value = `${zoomLevels[zoomIndex] * 100}%`;
+  zoomOut.disabled = zoomIndex === 0;
+  zoomIn.disabled = zoomIndex === zoomLevels.length - 1;
+  renderPreview();
+}
+
 function sizeView(view, width, height) {
-  view.frame.style.width = `${width}px`;
-  view.frame.style.height = `${height}px`;
+  view.frame.style.width = zoomedPx(width);
+  view.frame.style.height = zoomedPx(height);
   view.size.textContent = `${width} \u00d7 ${height}`;
 }
 
 function renderPreview() {
+  const edits = options();
+  splitControls.hidden = !edits.split;
+  splitOverlay.hidden = true;
+  splitError.textContent = "";
   list.querySelectorAll(".filename").forEach((button, index) => {
     button.setAttribute("aria-current", String(entries[index] === selected));
   });
@@ -170,10 +233,39 @@ function renderPreview() {
   }
   if (!selected) return;
   const { width, height } = selected;
-  const transformed = PixelImages.geometry(width, height, options());
+  const transformed = PixelImages.geometry(width, height, edits);
+  let grid;
+  if (edits.split) {
+    try {
+      grid = PixelImages.splitGrid(transformed, edits.split);
+    } catch (error) {
+      if (!(error instanceof PixelImages.ImageError)) throw error;
+      splitError.textContent = text[language][error.key];
+    }
+  }
+  const left = Math.min(0, grid?.left ?? 0);
+  const top = Math.min(0, grid?.top ?? 0);
+  const zoomTransform = `scale(${zoomLevels[zoomIndex]})`;
   sizeView(original, width, height);
-  sizeView(edited, transformed.width, transformed.height);
-  edited.image.style.transform = `matrix(${transformed.matrix.join(",")})`;
+  sizeView(edited,
+    Math.max(transformed.width, grid?.right ?? 0) - left,
+    Math.max(transformed.height, grid?.bottom ?? 0) - top);
+  const [a, b, c, d, e, f] = transformed.matrix;
+  original.image.style.transform = zoomTransform;
+  edited.image.style.transform = `${zoomTransform} matrix(${a},${b},${c},${d},${e - left},${f - top})`;
+  if (grid) {
+    Object.assign(splitOverlay.style, {
+      left: zoomedPx(grid.left - left),
+      top: zoomedPx(grid.top - top),
+      width: zoomedPx(grid.right - grid.left),
+      height: zoomedPx(grid.bottom - grid.top),
+    });
+    splitOverlay.style.setProperty("--tile-width", zoomedPx(grid.tileWidth));
+    splitOverlay.style.setProperty("--tile-height", zoomedPx(grid.tileHeight));
+    splitOverlay.style.setProperty("--grid-x", zoomedPx(grid.x - grid.left));
+    splitOverlay.style.setProperty("--grid-y", zoomedPx(grid.y - grid.top));
+    splitOverlay.hidden = false;
+  }
 }
 
 function renderLanguage() {
@@ -185,6 +277,9 @@ function renderLanguage() {
   }
   for (const element of document.querySelectorAll("[data-alt]")) {
     element.alt = text[language][element.dataset.alt];
+  }
+  for (const element of document.querySelectorAll("[data-label]")) {
+    element.setAttribute("aria-label", text[language][element.dataset.label]);
   }
   renderList();
   renderPreview();
@@ -211,8 +306,15 @@ function clearAll() {
   flipX.checked = PixelImages.defaults.flipX;
   flipY.checked = PixelImages.defaults.flipY;
   rotation.value = PixelImages.defaults.rotation;
+  const split = PixelImages.splitDefaults;
+  splitEnabled.checked = false;
+  tileWidth.value = split.width;
+  tileHeight.value = split.height;
+  offsetX.value = split.x;
+  offsetY.value = split.y;
+  fixedSize.checked = split.fixed;
   renderList();
-  renderPreview();
+  setZoom(0);
   renderButtons();
   renderFeedback();
   for (const entry of previous) URL.revokeObjectURL(entry.url);
@@ -268,19 +370,26 @@ async function save(all) {
   renderFeedback();
   const edits = options();
   const targets = all ? entries : [selected];
+  const archive = all || Boolean(edits.split);
   let name;
   try {
     const images = [];
     for (const entry of targets) {
       name = entry.file.name;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      const blob = await PixelImages.exportImage(entry, edits);
-      if (all) images.push({ name, bytes: new Uint8Array(await blob.arrayBuffer()) });
-      else download(blob, name);
+      const results = edits.split
+        ? await PixelImages.exportTiles(entry, edits, images.length)
+        : [{ name, blob: await PixelImages.exportImage(entry, edits) }];
+      for (const result of results) {
+        if (archive) images.push({ name: result.name, bytes: new Uint8Array(await result.blob.arrayBuffer()) });
+        else download(result.blob, result.name);
+      }
     }
-    if (all) {
+    if (archive) {
       name = undefined;
-      download(PixelImages.zipImages(images), "pixel-images.zip");
+      const archiveName = all ? "pixel-images.zip"
+        : `${selected.file.name.slice(0, -(selected.extension.length + 1))}-tiles.zip`;
+      download(PixelImages.zipImages(images), archiveName);
     }
   } catch (error) {
     report(error, name ? "cannotSave" : "cannotZip", name);
@@ -304,7 +413,9 @@ input.addEventListener("change", () => {
 clearButton.addEventListener("click", clearAll);
 saveButton.addEventListener("click", () => void save(false));
 saveAllButton.addEventListener("click", () => void save(true));
-batch.addEventListener("change", renderPreview);
+zoomIn.addEventListener("click", () => setZoom(zoomIndex + 1));
+zoomOut.addEventListener("click", () => setZoom(zoomIndex - 1));
+batch.addEventListener("input", renderPreview);
 
 let dragDepth = 0;
 const hasFiles = (event) => event.dataTransfer.types.includes("Files");

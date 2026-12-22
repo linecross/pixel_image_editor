@@ -3,9 +3,11 @@
 const PixelImages = (() => {
   const { parse, buildStream, gifSchema, decompressFrame, GifWriter, zipSync } = PixelImageLibs;
   const defaults = Object.freeze({ scale: 1, flipX: false, flipY: false, rotation: 0 });
+  const splitDefaults = Object.freeze({ width: 48, height: 48, fixed: false, x: 0, y: 0 });
   const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
   const maxSide = 8192;
   const maxPixels = 16_777_216;
+  const maxZipEntries = 65_534; // 0xffff is the ZIP64 sentinel.
 
   class ImageError extends Error {
     constructor(key) {
@@ -67,22 +69,49 @@ const PixelImages = (() => {
     }
   }
 
-  async function renderPng(entry, transform) {
+  function splitGrid({ width, height }, { width: tileWidth, height: tileHeight, fixed, x, y }) {
+    if (![tileWidth, tileHeight].every((size) => Number.isInteger(size) && size >= 1 && size <= maxSide)
+      || !Number.isSafeInteger(x) || !Number.isSafeInteger(y)) {
+      throw new ImageError("invalidSplit");
+    }
+    if (fixed) checkSize({ width: tileWidth, height: tileHeight });
+    if (x >= width || y >= height) throw new ImageError("splitOutside");
+
+    // Skip fully transparent leading cells without shifting the grid.
+    if (x < 0) x %= tileWidth;
+    if (y < 0) y %= tileHeight;
+    const columns = Math.ceil((width - x) / tileWidth);
+    const rows = Math.ceil((height - y) / tileHeight);
+    return {
+      x, y, columns, rows, tileWidth, tileHeight,
+      left: fixed ? x : Math.max(0, x),
+      top: fixed ? y : Math.max(0, y),
+      right: fixed ? x + columns * tileWidth : width,
+      bottom: fixed ? y + rows * tileHeight : height,
+    };
+  }
+
+  async function renderPng(entry, transform, tiles) {
     const image = await loadImage(entry.url);
     const canvas = document.createElement("canvas");
-    canvas.width = transform.width;
-    canvas.height = transform.height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Cannot initialize the image canvas.");
-    context.imageSmoothingEnabled = false;
-    context.setTransform(...transform.matrix);
-    context.drawImage(image, 0, 0);
-    return new Promise((resolve, reject) => {
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error("Cannot encode PNG."));
-      }, "image/png");
-    });
+    const [a, b, c, d, e, f] = transform.matrix;
+    const images = [];
+    for (const { x = 0, y = 0, width, height } of tiles) {
+      canvas.width = width;
+      canvas.height = height;
+      context.imageSmoothingEnabled = false;
+      context.setTransform(a, b, c, d, e - x, f - y);
+      context.drawImage(image, 0, 0);
+      images.push(await new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error("Cannot encode PNG."));
+        }, "image/png");
+      }));
+    }
+    return images;
   }
 
   function paletteColors(palette) {
@@ -112,7 +141,45 @@ const PixelImages = (() => {
     return pixels;
   }
 
-  async function renderGif(file, options) {
+  function gifTarget(tile, settings) {
+    const buffer = [];
+    const writer = new GifWriter(buffer, tile.width, tile.height, settings);
+    const parts = [];
+    function flush() {
+      parts.push(Uint8Array.from(buffer));
+      buffer.length = 0;
+      writer.setOutputBufferPosition(0);
+    }
+    return { tile, writer, parts, flush };
+  }
+
+  const emptyGifPixel = Uint8Array.of(0);
+
+  function writeGifTile({ tile, writer, flush }, x, y, { width, height }, pixels, settings) {
+    const left = Math.max(x, tile.x);
+    const top = Math.max(y, tile.y);
+    const clippedWidth = Math.min(x + width, tile.x + tile.width) - left;
+    const clippedHeight = Math.min(y + height, tile.y + tile.height) - top;
+    if (clippedWidth <= 0 || clippedHeight <= 0) {
+      // Even a frame outside this tile must contribute its original delay.
+      writer.addFrame(0, 0, 1, 1, emptyGifPixel, {
+        palette: [0, 0], delay: settings.delay, disposal: 1, transparent: 0,
+      });
+    } else {
+      if (clippedWidth !== width || clippedHeight !== height) {
+        const crop = new Uint8Array(clippedWidth * clippedHeight);
+        for (let row = 0; row < clippedHeight; row++) {
+          const start = (top - y + row) * width + left - x;
+          crop.set(pixels.subarray(start, start + clippedWidth), row * clippedWidth);
+        }
+        pixels = crop;
+      }
+      writer.addFrame(left - tile.x, top - tile.y, clippedWidth, clippedHeight, pixels, settings);
+    }
+    flush();
+  }
+
+  async function renderGif(file, options, tiles) {
     const stream = buildStream(new Uint8Array(await file.arrayBuffer()));
     const gif = parse(stream, gifSchema);
     // The parser can stop at an invalid block instead of throwing.
@@ -131,9 +198,8 @@ const PixelImages = (() => {
       && app.blocks.length >= 3 && app.blocks[0] === 1);
     if (loop) settings.loop = loop.blocks[1] | (loop.blocks[2] << 8);
 
-    const buffer = [];
-    const parts = [];
-    const writer = new GifWriter(buffer, transform.width, transform.height, settings);
+    const targets = (tiles ?? [{ x: 0, y: 0, width: transform.width, height: transform.height }])
+      .map((tile) => gifTarget(tile, settings));
     const [a, b, c, d, e, f] = transform.matrix;
     let control;
     let frameCount = 0;
@@ -154,39 +220,73 @@ const PixelImages = (() => {
         const edited = transformIndices(pixels, area.width, area.height, local, options.scale);
         const x = a * area.left + c * area.top + e - local.matrix[4];
         const y = b * area.left + d * area.top + f - local.matrix[5];
-        writer.addFrame(x, y, local.width, local.height, edited, {
+        const frameSettings = {
           palette: frame.image.lct ? paletteColors(frame.image.lct) : undefined,
           delay: control?.delay,
           disposal: control?.extras.disposal,
           transparent: control?.extras.transparentColorGiven ? control.transparentColorIndex : undefined,
-        });
-        parts.push(Uint8Array.from(buffer));
-        buffer.length = 0;
-        writer.setOutputBufferPosition(0);
+        };
+        for (const target of targets) {
+          writeGifTile(target, x, y, local, edited, frameSettings);
+          if (performance.now() - lastYield > 50) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            lastYield = performance.now();
+          }
+        }
         control = undefined;
         frameCount++;
-        if (performance.now() - lastYield > 50) {
-          await new Promise((resolve) => setTimeout(resolve, 0));
-          lastYield = performance.now();
-        }
       }
       if (frame.text) control = undefined;
     }
     if (!frameCount) throw new Error("GIF contains no image frames.");
-    writer.end();
-    parts.push(Uint8Array.from(buffer));
-    return new Blob(parts, { type: "image/gif" });
+    return targets.map(({ writer, parts, flush }) => {
+      writer.end();
+      flush();
+      return new Blob(parts, { type: "image/gif" });
+    });
   }
 
-  function exportImage(entry, options) {
+  async function exportImage(entry, options) {
     const transform = geometry(entry.width, entry.height, options);
     const [a, b, c, d] = transform.matrix;
     if (a === 1 && b === 0 && c === 0 && d === 1) return entry.file;
     checkSize(transform);
-    return entry.extension === "png" ? renderPng(entry, transform) : renderGif(entry.file, options);
+    const [image] = await (entry.extension === "png"
+      ? renderPng(entry, transform, [transform])
+      : renderGif(entry.file, options));
+    return image;
+  }
+
+  async function exportTiles(entry, options, queued) {
+    const transform = geometry(entry.width, entry.height, options);
+    const grid = splitGrid(transform, options.split);
+    checkSize(transform);
+    if (grid.rows * grid.columns > maxZipEntries - queued) throw new ImageError("tooManyTiles");
+
+    const dot = entry.file.name.lastIndexOf(".");
+    const stem = entry.file.name.slice(0, dot);
+    const extension = entry.file.name.slice(dot);
+    const tiles = [];
+    for (let row = 0; row < grid.rows; row++) {
+      const top = grid.y + row * grid.tileHeight;
+      const y = Math.max(top, grid.top);
+      const height = Math.min(top + grid.tileHeight, grid.bottom) - y;
+      for (let column = 0; column < grid.columns; column++) {
+        const left = grid.x + column * grid.tileWidth;
+        const x = Math.max(left, grid.left);
+        const width = Math.min(left + grid.tileWidth, grid.right) - x;
+        const name = `${stem}_${row + 1}_${column + 1}${extension}`;
+        tiles.push({ x, y, width, height, name });
+      }
+    }
+    const images = entry.extension === "png"
+      ? await renderPng(entry, transform, tiles)
+      : await renderGif(entry.file, options, tiles);
+    return tiles.map(({ name }, i) => ({ name, blob: images[i] }));
   }
 
   function zipImages(images) {
+    if (images.length > maxZipEntries) throw new ImageError("tooManyTiles");
     const files = Object.create(null);
     const counts = new Map();
     for (const { name } of images) {
@@ -200,5 +300,5 @@ const PixelImages = (() => {
     return new Blob([zipSync(files, { level: 0 })], { type: "application/zip" });
   }
 
-  return { defaults, ImageError, loadEntry, geometry, exportImage, zipImages };
+  return { defaults, splitDefaults, ImageError, loadEntry, geometry, splitGrid, exportImage, exportTiles, zipImages };
 })();
