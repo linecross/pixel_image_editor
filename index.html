@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pixel Image Editor</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="vendor/codecs.js"></script>
+  <script defer src="image-processing.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="titlebar">
+    <h1 data-text="title">Pixel Image Editor</h1>
+    <label class="locale">
+      <span data-text="language">Language</span>
+      <select id="language">
+        <option value="en" lang="en">English</option>
+        <option value="zh-Hant" lang="zh-Hant">繁體中文</option>
+      </select>
+    </label>
+  </header>
+
+  <main>
+    <p id="status" role="status"></p>
+    <ul id="errors" role="alert"></ul>
+    <div class="workspace">
+      <section class="pane files" aria-labelledby="files-heading">
+        <h2 id="files-heading" data-text="files">Files</h2>
+        <input id="file-input" type="file" accept=".png,.gif,image/png,image/gif" multiple hidden>
+        <button id="pick" type="button" data-text="pick">Select images</button>
+        <p id="empty-files" data-text="noFiles">No images added.</p>
+        <ul id="file-list"></ul>
+        <button id="clear" type="button" data-text="clear">Clear All</button>
+      </section>
+
+      <section class="pane editor" aria-labelledby="editor-heading">
+        <h2 id="editor-heading" data-text="comparison">Comparison</h2>
+        <div id="empty-preview" class="empty">
+          <strong data-text="drop">Drag PNG or GIF images here</strong>
+          <span data-text="dropHelp">or select files. You can add multiple images, including animated GIFs.</span>
+        </div>
+        <div id="views" class="comparison" hidden>
+          <figure>
+            <figcaption>
+              <span data-text="original">Original</span>
+              <small id="original-size"></small>
+            </figcaption>
+            <div class="stage">
+              <div id="original-frame" class="image-frame">
+                <img id="original-image" alt="Original image" data-alt="originalAlt" draggable="false">
+              </div>
+            </div>
+          </figure>
+          <figure>
+            <figcaption>
+              <span data-text="preview">Preview</span>
+              <small id="preview-size"></small>
+            </figcaption>
+            <div class="stage">
+              <div id="preview-frame" class="image-frame">
+                <img id="preview-image" alt="Edited image preview" data-alt="previewAlt" draggable="false">
+              </div>
+            </div>
+          </figure>
+        </div>
+      </section>
+
+      <section class="pane controls" aria-labelledby="batch-heading">
+        <div class="save-buttons">
+          <button id="save" type="button" data-text="save" disabled>Save</button>
+          <button id="save-all" class="primary" type="button" data-text="saveAll" disabled>Save All</button>
+        </div>
+        <fieldset id="batch">
+          <legend id="batch-heading" data-text="batch">Batch Edit</legend>
+          <p data-text="batchHelp">Applies to all images.</p>
+          <label class="option">
+            <span data-text="scale">Scale</span>
+            <select id="scale">
+              <option value="1">100%</option>
+              <option value="2">200%</option>
+              <option value="3">300%</option>
+              <option value="4">400%</option>
+              <option value="5">500%</option>
+              <option value="8">800%</option>
+              <option value="10">1000%</option>
+            </select>
+          </label>
+          <div class="option" role="group" aria-labelledby="flip-heading">
+            <span id="flip-heading" data-text="flip">Flip</span>
+            <label class="check">
+              <input id="flip-x" type="checkbox">
+              <span data-text="horizontal">Horizontal</span>
+            </label>
+            <label class="check">
+              <input id="flip-y" type="checkbox">
+              <span data-text="vertical">Vertical</span>
+            </label>
+          </div>
+          <label class="option">
+            <span data-text="rotate">Rotate</span>
+            <select id="rotation">
+              <option value="0">0°</option>
+              <option value="90">90°</option>
+              <option value="180">180°</option>
+              <option value="270">270°</option>
+            </select>
+          </label>
+        </fieldset>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
